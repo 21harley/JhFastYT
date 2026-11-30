@@ -1,5 +1,9 @@
+import glob
 import io
 import os
+import tempfile
+import time
+import tkinter as tk
 import http.cookiejar
 import json
 import sqlite3
@@ -13,7 +17,8 @@ from tkinter import filedialog
 
 import customtkinter as ctk
 import yt_dlp
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageTk
+from yt_dlp.utils import sanitize_filename
 
 VIDEO_FORMATS = ["mp4", "mkv", "webm"]
 AUDIO_FORMATS = ["mp3", "m4a", "opus", "flac", "wav"]
@@ -22,6 +27,10 @@ ACCENT = "#e5383b"
 HOVER = "#c1272d"
 THUMB = (128, 72)
 BG, PANEL, MUTED = "#1c1c1c", "#242424", "#9a9a9a"
+VIDEO = (640, 360)
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+OUT_DIR = Path.home() / "Downloads" / "JhFastYT"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 # Instalado: <raiz>/app/JhFastYT.exe. Desarrollo: <raiz>/src/app.py. Herramientas y datos viven en <raiz>.
 ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
@@ -57,6 +66,9 @@ def q(sql, *args):
 q("""CREATE TABLE IF NOT EXISTS videos(
     id TEXT PRIMARY KEY, url TEXT, title TEXT, uploader TEXT, duration INT, thumb BLOB,
     status TEXT, fmt TEXT, added_at TEXT, downloaded_at TEXT)""")
+if "path" not in [r["name"] for r in q("PRAGMA table_info(videos)")]:
+    q("ALTER TABLE videos ADD COLUMN path TEXT")
+FFMPEG = str(TOOLS / "ffmpeg.exe") if (TOOLS / "ffmpeg.exe").exists() else "ffmpeg"
 
 
 SESSION = []  # cookies de YouTube en memoria; solo van a disco si el usuario marca "Mantener sesión abierta"
@@ -166,6 +178,85 @@ def fmt_duration(s):
     return f"{h}:{m:02}:{s:02}" if h else f"{m}:{s:02}"
 
 
+def media_path(row):
+    """Archivo descargado. Las descargas anteriores a guardar la ruta se buscan por título en la carpeta por defecto."""
+    if row.get("path") and Path(row["path"]).exists():
+        return Path(row["path"])
+    # ponytail: solo busca en Descargas\JhFastYT; un archivo viejo bajado a otra carpeta no se encuentra
+    hits = list(OUT_DIR.glob(glob.escape(sanitize_filename(row.get("title") or "")) + ".*"))
+    return hits[0] if hits else None
+
+
+class Player:
+    """Reproduce dentro de la tarjeta: ffmpeg decodifica los cuadros a 640x360 y el audio suena con winsound
+    desde un WAV temporal. Solo reproducir/detener (sin pausa ni adelantar)."""
+    current = None
+
+    def __init__(self, item, path):
+        if Player.current:
+            Player.current.stop()
+        Player.current = self
+        self.item, self.path, self.proc, self.frame, self.t0, self.alive = item, path, None, None, None, True
+        self.video = path.suffix[1:] not in AUDIO_FORMATS
+        self.wav = Path(tempfile.gettempdir()) / f"jhfastyt-{id(self)}.wav"
+        threading.Thread(target=self.start, daemon=True).start()
+
+    def start(self):
+        import winsound
+
+        # ponytail: el audio completo pasa a WAV antes de sonar (~10 MB/min); para videos de horas tardaría en empezar
+        subprocess.run([FFMPEG, "-v", "error", "-y", "-i", str(self.path), "-vn", "-ac", "2", "-ar", "44100", str(self.wav)],
+                       creationflags=NO_WINDOW)
+        if not self.alive:
+            return self.wav.unlink(missing_ok=True)
+        if self.video:
+            w, h = VIDEO
+            self.proc = subprocess.Popen(
+                [FFMPEG, "-v", "error", "-re", "-i", str(self.path), "-an", "-vf",
+                 f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=25",
+                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-"], stdout=subprocess.PIPE, creationflags=NO_WINDOW)
+        winsound.PlaySound(str(self.wav), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        self.t0 = time.monotonic()
+        while self.video and self.alive:
+            buf = self.proc.stdout.read(VIDEO[0] * VIDEO[1] * 3)
+            if len(buf) < VIDEO[0] * VIDEO[1] * 3:
+                break
+            self.frame = buf
+
+    def tick(self):
+        if not self.alive:
+            return
+        it = self.item
+        if self.t0:
+            el, dur = time.monotonic() - self.t0, it.row["duration"] or 0
+            if self.frame:
+                img = ImageTk.PhotoImage(Image.frombytes("RGB", VIDEO, self.frame))
+                self.frame = None
+                it.screen.configure(image=img)
+                it.screen.image = img
+            it.meta.configure(text=f"{fmt_duration(el) or '0:00'} / {fmt_duration(dur)}")
+            if dur:
+                it.bar.set(min(el / dur, 1))
+                if el > dur + 1:
+                    return self.stop()
+        it.after(40, self.tick)
+
+    def stop(self):
+        import winsound
+
+        self.alive = False
+        if Player.current is self:
+            Player.current = None
+        winsound.PlaySound(None, 0)
+        if self.proc:
+            self.proc.kill()
+        self.item.stopped()
+        try:
+            self.wav.unlink(missing_ok=True)
+        except OSError:  # aún lo usa ffmpeg; start() lo borra al terminar
+            pass
+
+
 class Item(ctk.CTkFrame):
     """Tarjeta de un video: preview, datos y (si está pendiente) progreso."""
 
@@ -192,6 +283,11 @@ class Item(ctk.CTkFrame):
         if row.get("title"):
             self.set_data(row)
 
+    def destroy(self):
+        if Player.current and Player.current.item is self:
+            Player.current.stop()
+        super().destroy()
+
     def set_data(self, row):
         self.row = row
         done = row["status"] == "done"
@@ -200,10 +296,13 @@ class Item(ctk.CTkFrame):
         meta = f"{row['uploader'] or ''} · {fmt_duration(row['duration'])}"
         if done:
             meta += f" · {row['fmt']} · {row['downloaded_at']}"
+            if not hasattr(self, "play_btn"):
+                self.build_media()
         else:
             self.bar.grid(row=2, column=1, sticky="ew", padx=(0, 10), pady=(2, 10))
             if not hasattr(self, "dl_btn"):
                 self.build_options()
+        self.meta_text = meta
         self.meta.configure(text=meta)
         if row["thumb"]:
             ci = ctk.CTkImage(Image.open(io.BytesIO(row["thumb"])).convert("RGB"), size=THUMB)
@@ -222,9 +321,53 @@ class Item(ctk.CTkFrame):
         self.fmt_box.grid(row=0, column=1, padx=4)
         self.q_box = ctk.CTkOptionMenu(r, values=QUALITIES, variable=self.quality, width=80)
         self.q_box.grid(row=0, column=2, padx=4)
-        self.dl_btn = ctk.CTkButton(r, text="Descargar", height=34, fg_color=ACCENT, hover_color=HOVER,
-                                    command=lambda: self.on_download([self]))
+        self.dl_btn = ctk.CTkButton(r, text="Descargar", width=130, height=34, fg_color=ACCENT, hover_color=HOVER,
+                                    text_color_disabled="#ffffff", command=lambda: self.on_download([self]))
         self.dl_btn.grid(row=0, column=3, sticky="e", padx=8)
+
+    def spin(self, i=0):
+        """Mientras descarga, el botón muestra un spinner en vez de quedar gris."""
+        if self.state != "downloading":
+            return self.dl_btn.configure(text="Descargar")
+        self.dl_btn.configure(text=f"{SPIN[i % len(SPIN)]}  Descargando")
+        self.after(90, self.spin, i + 1)
+
+    def build_media(self):
+        r = ctk.CTkFrame(self, fg_color="transparent")
+        r.grid(row=2, column=1, sticky="w", pady=(4, 10))
+        self.play_btn = ctk.CTkButton(r, text="Reproducir", image=icon(0xE768, 13), width=0, height=26, corner_radius=6,
+                                      fg_color=ACCENT, hover_color=HOVER, command=self.toggle_play)
+        self.play_btn.pack(side="left")
+        ctk.CTkButton(r, text="Abrir carpeta", image=icon(0xE838, 13), width=0, height=26, corner_radius=6,
+                      fg_color="#3a3a3a", hover_color="#454545", command=self.open_folder).pack(side="left", padx=6)
+        self.screen = tk.Label(self, bg="#000000", bd=0)
+
+    def open_folder(self):
+        p = media_path(self.row)
+        if not p:
+            return self.meta.configure(text="No se encontró el archivo en la carpeta")
+        subprocess.Popen(f'explorer /select,"{p}"')
+
+    def toggle_play(self):
+        if Player.current and Player.current.item is self:
+            return Player.current.stop()
+        p = media_path(self.row)
+        if not p:
+            return self.meta.configure(text="No se encontró el archivo en la carpeta")
+        self.play_btn.configure(text="Detener", image=icon(0xE71A, 13))
+        if p.suffix[1:] not in AUDIO_FORMATS:
+            self.screen.configure(image="", width=VIDEO[0], height=VIDEO[1])
+            self.screen.grid(row=3, column=0, columnspan=3, padx=10, pady=(0, 6))
+        self.bar.set(0)
+        self.bar.grid(row=4, column=0, columnspan=3, sticky="ew", padx=10, pady=(0, 10))
+        self.meta.configure(text="Cargando…")
+        self.after(40, Player(self, p).tick)
+
+    def stopped(self):
+        self.play_btn.configure(text="Reproducir", image=icon(0xE768, 13))
+        self.screen.grid_remove()
+        self.bar.grid_remove()
+        self.meta.configure(text=self.meta_text)
 
     def on_mode(self, _=None):
         audio = self.mode.get() == "Audio"
@@ -278,7 +421,7 @@ class App(ctk.CTk):
         self.title("JhFastYT")
         self.geometry("900x700")
         self.minsize(580, 560)
-        self.out = ctk.StringVar(value=str(Path.home() / "Downloads" / "JhFastYT"))
+        self.out = ctk.StringVar(value=str(OUT_DIR))
         self.pending, self.history, self.tab = [], [], "Pendientes"
 
         self.columnconfigure(0, weight=1)
@@ -290,10 +433,11 @@ class App(ctk.CTk):
         box = ctk.CTkFrame(top, fg_color=PANEL, border_width=2, border_color="#bdbdbd", corner_radius=6)
         box.grid(row=0, column=0, sticky="ew", padx=(0, 10))
         box.columnconfigure(1, weight=1)
-        ctk.CTkLabel(box, text="", image=icon(0xE71B, 16, MUTED), width=20).grid(row=0, column=0, padx=(10, 0))
-        self.url = ctk.CTkEntry(box, placeholder_text="Pega una URL de YouTube aquí y presiona Enter", height=32,
-                                border_width=0, fg_color=PANEL)
-        self.url.grid(row=0, column=1, sticky="ew", padx=(2, 6), pady=2)
+        # Hijos con corner_radius=0 y separados del borde: si no, su fondo tapa las esquinas redondeadas del marco.
+        ctk.CTkLabel(box, text="", image=icon(0xE71B, 16, MUTED), width=20, height=24).grid(row=0, column=0, padx=(10, 0), pady=5)
+        self.url = ctk.CTkEntry(box, placeholder_text="Pega una URL de YouTube aquí y presiona Enter", height=28,
+                                border_width=0, corner_radius=0, fg_color=PANEL)
+        self.url.grid(row=0, column=1, sticky="ew", padx=(4, 8), pady=4)
         self.url.bind("<Return>", lambda e: self.add())
         ctk.CTkButton(top, text="AGREGAR", image=icon(0xE710, 14), width=108, height=36, corner_radius=6,
                       fg_color=ACCENT, hover_color=HOVER, font=ctk.CTkFont(size=14), command=self.add).grid(row=0, column=1)
@@ -448,7 +592,7 @@ class App(ctk.CTk):
             self.pending.remove(item)
             item.destroy()
             return self.refresh_empty()
-        q("INSERT INTO videos VALUES(?,?,?,?,?,?,'pending',NULL,?,NULL)", info["id"], item.row["url"], info.get("title"),
+        q("INSERT INTO videos VALUES(?,?,?,?,?,?,'pending',NULL,?,NULL,NULL)", info["id"], item.row["url"], info.get("title"),
           info.get("uploader"), info.get("duration"), thumb, datetime.now().isoformat(timespec="seconds"))
         item.set_data(dict(q("SELECT * FROM videos WHERE id=?", info["id"])[0]))
         self.sync_btn()
@@ -483,6 +627,7 @@ class App(ctk.CTk):
         for i in todo:
             i.state = "downloading"
             i.dl_btn.configure(state="disabled")
+            i.spin()
             i.set_status("En cola…")
         self.sync_btn()
         threading.Thread(target=self.run, args=(todo,), daemon=True).start()
@@ -492,8 +637,8 @@ class App(ctk.CTk):
             label = item.label()
             try:
                 with ydl(self.opts(item)) as y:
-                    y.download([item.row["url"]])
-                self.after(0, self.mark_done, item, label)
+                    info = y.extract_info(item.row["url"])
+                self.after(0, self.mark_done, item, label, info["requested_downloads"][-1]["filepath"])
             except Exception as e:
                 item.state = "ready"
                 self.check_bot(str(e))
@@ -504,9 +649,9 @@ class App(ctk.CTk):
         item.set_status(f"Error: {msg}")
         self.sync_btn()
 
-    def mark_done(self, item, label):
-        q("UPDATE videos SET status='done', fmt=?, downloaded_at=? WHERE id=?", label,
-          datetime.now().strftime("%Y-%m-%d %H:%M"), item.row["id"])
+    def mark_done(self, item, label, path):
+        q("UPDATE videos SET status='done', fmt=?, downloaded_at=?, path=? WHERE id=?", label,
+          datetime.now().strftime("%Y-%m-%d %H:%M"), path, item.row["id"])
         row = dict(q("SELECT * FROM videos WHERE id=?", item.row["id"])[0])
         self.pending.remove(item)
         item.destroy()
